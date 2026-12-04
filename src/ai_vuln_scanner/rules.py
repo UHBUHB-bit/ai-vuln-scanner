@@ -27,7 +27,7 @@ ESCAPE_FUNCS = {"escape", "html_escape"}
 class Finding:
     """One scanner finding."""
 
-    def __init__(self, vuln_type, severity, line, col, title, explanation, fix, code=""):
+    def __init__(self, vuln_type, severity, line, col, title, explanation, fix, code="", triage_note=""):
         self.vuln_type = vuln_type
         self.severity = severity
         self.line = line
@@ -36,9 +36,12 @@ class Finding:
         self.explanation = explanation
         self.fix = fix
         self.code = code
+        # Set by LLM/local triage when a finding was kept but changed
+        # (e.g. downgraded) or confirmed. Empty when triage did nothing.
+        self.triage_note = triage_note
 
     def to_dict(self):
-        return {
+        d = {
             "type": self.vuln_type,
             "severity": self.severity,
             "line": self.line,
@@ -48,6 +51,9 @@ class Finding:
             "fix": self.fix,
             "code": self.code,
         }
+        if self.triage_note:
+            d["triage_note"] = self.triage_note
+        return d
 
 
 def _source_segment(tree, node):
@@ -363,15 +369,312 @@ def detect_command_injection(tree, tainted):
     return findings
 
 
+# --- v2 helpers: sanitisation -------------------------------------------
+# A name is "sanitised" when it was produced by a call that strips the
+# dangerous part of the input, e.g. os.path.basename(x) for paths.
+# Rule-level checks use this; the local triage in llm.py additionally
+# recognises allow-list / guard checks (e.g. `if ".." in p: raise`)
+# that the rules alone cannot understand.
+PATH_SANITIZERS = {"basename", "quote"}
+URL_SANITIZERS = {"quote"}
+
+
+def _call_func_name(node):
+    """Name of the function being called, or ''."""
+    if not isinstance(node, ast.Call):
+        return ""
+    return _call_name(node)
+
+
+def collect_sanitized(tree):
+    """Names assigned from a sanitiser call, e.g. safe = basename(p)."""
+    sanitized = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            name = _call_func_name(node.value)
+            if name in PATH_SANITIZERS or name in URL_SANITIZERS:
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        sanitized.add(t.id)
+    return sanitized
+
+
+def _is_sanitized_expr(node, sanitized):
+    """True if the expression is a sanitiser call or a sanitised name."""
+    if isinstance(node, ast.Name):
+        return node.id in sanitized
+    if isinstance(node, ast.Call):
+        return _call_func_name(node) in PATH_SANITIZERS or _call_func_name(node) in URL_SANITIZERS
+    if isinstance(node, ast.BinOp):
+        return _is_sanitized_expr(node.left, sanitized) and _is_sanitized_expr(node.right, sanitized)
+    if isinstance(node, ast.JoinedStr):
+        return all(
+            not isinstance(v, ast.FormattedValue)
+            or _is_sanitized_expr(v.value, sanitized)
+            for v in node.values
+        )
+    return False
+
+
+def _tainted_args(node, tainted):
+    return [a for a in node.args if _is_tainted_expr(a, tainted)]
+
+
+# --- v2 rule: Path Traversal (CWE-22) ------------------------------------
+
+def detect_path_traversal(tree, tainted, sanitized):
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        seg = _source_segment(tree, node)
+        is_open = name in {"open", "Path"} or seg.startswith("io.open(")
+        is_join = name == "join" and "os.path" in seg
+        if not (is_open or is_join):
+            continue
+        if not node.args:
+            continue
+        # open() with a constant path, or Path("data/file.txt") -> safe.
+        # join() is only a sink when the result is actually used to open
+        # a file; flagging join() itself would double-count, so only
+        # flag join() when it is the direct argument of open()/Path()
+        # -- handled by flagging the outer call, not the join itself.
+        if is_join:
+            continue
+        tainted_args = _tainted_args(node, tainted)
+        if not tainted_args:
+            continue
+        # Sanitised: open(basename(p)), open(join(BASE, safe_name)).
+        # A join() is safe only when every component is a constant
+        # or a sanitised value.
+        def _path_arg_is_safe(arg):
+            if isinstance(arg, ast.Constant):
+                return True
+            if _is_sanitized_expr(arg, sanitized):
+                return True
+            if isinstance(arg, ast.Call) and _call_name(arg) == "join":
+                return all(
+                    isinstance(a, ast.Constant) or _is_sanitized_expr(a, sanitized)
+                    for a in arg.args
+                )
+            return False
+
+        if all(_path_arg_is_safe(a) for a in tainted_args):
+            continue
+        findings.append(
+            Finding(
+                vuln_type="Path Traversal",
+                severity="High",
+                line=getattr(node, "lineno", 0),
+                col=getattr(node, "col_offset", 0),
+                title="Path Traversal (CWE-22)",
+                explanation=(
+                    "User-controlled input is used as a file path without "
+                    "validation. An attacker can use '../' to read or "
+                    "write files outside the intended directory."
+                ),
+                fix="Validate the path: use os.path.basename(), resolve "
+                "it against a base directory and check the result "
+                "starts with that base, or allow-list permitted names.",
+                code=_source_segment(tree, node),
+            )
+        )
+    return findings
+
+
+# --- v2 rule: SSRF (CWE-918) ----------------------------------------------
+
+SSRF_FUNCS = {"get", "post", "put", "delete", "head", "patch", "request", "urlopen", "Request"}
+
+
+def _is_ssrf_call(node, tree):
+    name = _call_name(node)
+    if name not in SSRF_FUNCS:
+        return False
+    seg = _source_segment(tree, node)
+    func = node.func
+    # requests.get/post/..., urllib.request.urlopen, http.client.*,
+    # or a bare urlopen / Request imported from urllib.request.
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        if func.value.id in {"requests", "urllib", "http"}:
+            return True
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute):
+        return True  # urllib.request.urlopen, http.client.HTTPConnection
+    if "requests." in seg or "urlopen" in seg or "urllib" in seg:
+        return True
+    if isinstance(func, ast.Name) and name in {"urlopen", "Request"}:
+        return True
+    return False
+
+
+def detect_ssrf(tree, tainted, sanitized):
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if not _is_ssrf_call(node, tree):
+            continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+            continue  # constant URL -> not attacker-controlled
+        if not _is_tainted_expr(arg, tainted):
+            continue
+        if _is_sanitized_expr(arg, sanitized):
+            continue
+        findings.append(
+            Finding(
+                vuln_type="Server-Side Request Forgery (SSRF)",
+                severity="High",
+                line=getattr(node, "lineno", 0),
+                col=getattr(node, "col_offset", 0),
+                title="Server-Side Request Forgery (CWE-918)",
+                explanation=(
+                    "User-controlled input is used as a URL for an "
+                    "outgoing HTTP request. An attacker can make the "
+                    "server request internal / cloud-metadata URLs."
+                ),
+                fix="Allow-list the destination host / URL prefix, "
+                "validate with urllib.parse.urlparse and reject "
+                "private IP ranges, and never pass raw user input "
+                "as the whole URL.",
+                code=_source_segment(tree, node),
+            )
+        )
+    return findings
+
+
+# --- v2 rule: Hardcoded Secret (CWE-798) -----------------------------------
+
+SECRET_NAMES = ("password", "passwd", "pwd", "api_key", "apikey", "secret", "token", "auth_key", "private_key")
+PLACEHOLDERS = ("xxx", "todo", "example", "placeholder", "changeme", "change_me", "your-", "your_", "dummy", "sample")
+
+
+def _looks_like_secret_name(name):
+    low = name.lower()
+    return any(s in low for s in SECRET_NAMES)
+
+
+def _is_placeholder(value):
+    low = value.lower()
+    return any(p in low for p in PLACEHOLDERS) or low in {"", "test", "password", "123456", "12345678"}
+
+
+def _secret_finding(tree, node, name, value):
+    severity = "High" if len(value) >= 16 or value.startswith(("sk-", "AKIA", "ghp_")) else "Medium"
+    return Finding(
+        vuln_type="Hardcoded Secret",
+        severity=severity,
+        line=getattr(node, "lineno", 0),
+        col=getattr(node, "col_offset", 0),
+        title="Hardcoded Secret (CWE-798)",
+        explanation=(
+            f"A secret is hardcoded in source as '{name}'. Anyone who "
+            "can read the code (now that the repo is public) can use it."
+        ),
+        fix="Move the secret to an environment variable, e.g. "
+        "os.environ.get('API_KEY'), or a secret manager, and rotate "
+        "the exposed value immediately.",
+        # Never echo the secret literal into a report.
+        code=f"{name} = \"<redacted>\"",
+    )
+
+
+def detect_hardcoded_secret(tree):
+    findings = []
+    for node in ast.walk(tree):
+        # x = "long literal"
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            value = node.value.value
+            if len(value) < 8 or _is_placeholder(value):
+                continue
+            for target in node.targets:
+                if isinstance(target, ast.Name) and _looks_like_secret_name(target.id):
+                    findings.append(_secret_finding(tree, node, target.id, value))
+        # {"api_key": "long literal"}
+        if isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values):
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    continue
+                if not isinstance(val, ast.Constant) or not isinstance(val.value, str):
+                    continue
+                if len(val.value) < 8 or _is_placeholder(val.value):
+                    continue
+                if _looks_like_secret_name(key.value):
+                    findings.append(_secret_finding(tree, node, key.value, val.value))
+    return findings
+
+
+# --- v2 rule: Insecure Deserialization (CWE-502) --------------------------
+
+def detect_insecure_deserialization(tree, tainted):
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        seg = _source_segment(tree, node)
+        func = node.func
+        module = ""
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            module = func.value.id
+        # pickle.loads/load, marshal.loads/load, dill.loads/load
+        is_pickle = module in {"pickle", "marshal", "dill"} and name in {"loads", "load"}
+        # yaml.load without SafeLoader (yaml.safe_load is safe)
+        is_yaml = module == "yaml" and name == "load"
+        if not (is_pickle or is_yaml):
+            continue
+        if is_yaml:
+            loader = None
+            for kw in node.keywords:
+                if kw.arg == "Loader":
+                    loader = _source_segment(tree, kw.value)
+            if loader and "SafeLoader" in loader:
+                continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        # Only flag untrusted input: a tainted value, or data coming
+        # from a request / file / input call in the same expression.
+        if not _is_tainted_expr(arg, tainted) and "request" not in seg and "read(" not in seg:
+            continue
+        findings.append(
+            Finding(
+                vuln_type="Insecure Deserialization",
+                severity="High",
+                line=getattr(node, "lineno", 0),
+                col=getattr(node, "col_offset", 0),
+                title="Insecure Deserialization (CWE-502)",
+                explanation=(
+                    "Untrusted data is deserialized with pickle / yaml.load / "
+                    "marshal / dill, which can execute arbitrary code "
+                    "during loading."
+                ),
+                fix="Use a safe format instead: json.loads() for JSON, "
+                "or yaml.safe_load() / yaml.load(..., Loader=SafeLoader) "
+                "for YAML. Never unpickle untrusted data.",
+                code=_source_segment(tree, node),
+            )
+        )
+    return findings
+
+
 def run_all_rules(tree):
-    """Run all v1 detectors and return deduplicated findings."""
+    """Run all v2 detectors and return deduplicated findings."""
     # Attach source for _source_segment helpers.
     tainted = collect_tainted(tree)
     sql_vars = collect_sql_vars(tree, tainted)
+    sanitized = collect_sanitized(tree)
     findings = []
     findings.extend(detect_sql_injection(tree, tainted, sql_vars))
     findings.extend(detect_xss(tree, tainted))
     findings.extend(detect_command_injection(tree, tainted))
+    findings.extend(detect_path_traversal(tree, tainted, sanitized))
+    findings.extend(detect_ssrf(tree, tainted, sanitized))
+    findings.extend(detect_hardcoded_secret(tree))
+    findings.extend(detect_insecure_deserialization(tree, tainted))
 
     seen = set()
     unique = []
