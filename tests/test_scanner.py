@@ -1,15 +1,31 @@
 """Tests for the v2 scanner (stdlib unittest only)."""
 
+import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from ai_vuln_scanner.filtering import (
+    apply_ignore,
+    filter_by_severity,
+    load_ignore_rules,
+    normalise_severity,
+    parse_ignore_text,
+)
 from ai_vuln_scanner.llm import LocalTriage, NullTriage, OpenAITriage
-from ai_vuln_scanner.scanner import scan_file, scan_path, scan_source
+from ai_vuln_scanner.report import build_report, render_sarif
+from ai_vuln_scanner.scanner import (
+    scan_file,
+    scan_path,
+    scan_path_with_counts,
+    scan_source,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -120,6 +136,175 @@ class TestTriage(unittest.TestCase):
             "import requests\ndef f(u):\n    return requests.get(u).text\n",
             triage=NullTriage(),
         )[0].to_dict())
+
+
+class TestSarif(unittest.TestCase):
+    def _sarif_for(self, path):
+        _, findings = scan_file(path)
+        report = build_report([(str(path), findings)])
+        return report, render_sarif(report)
+
+    def test_sarif_structure(self):
+        report, sarif = self._sarif_for(ROOT / "examples" / "vulnerable_example.py")
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(sarif["$schema"], "https://json.schemastore.org/sarif-2.1.0.json")
+        run = sarif["runs"][0]
+        driver = run["tool"]["driver"]
+        self.assertEqual(driver["name"], "ai-vuln-scanner")
+        self.assertEqual(driver["version"], "0.3.0")
+        self.assertEqual(driver["informationUri"], "https://github.com/VulnDreamer/ai-vuln-scanner")
+        # One rule per known vulnerability type, stable IDs.
+        self.assertEqual(len(driver["rules"]), 7)
+        self.assertEqual(
+            [r["id"] for r in driver["rules"]],
+            [f"AI-VULN-00{i}" for i in range(1, 8)],
+        )
+        self.assertEqual(len(run["results"]), 10)
+        self.assertEqual(report["summary"]["total_findings"], 10)
+
+    def test_sarif_level_mapping_and_locations(self):
+        _, sarif = self._sarif_for(ROOT / "examples" / "vulnerable_example.py")
+        results = sarif["runs"][0]["results"]
+        by_type = {}
+        for r in results:
+            by_type.setdefault(r["properties"]["vuln_type"], []).append(r)
+        # High -> error, Medium (XSS) -> warning.
+        self.assertEqual(by_type["SQL Injection"][0]["level"], "error")
+        self.assertEqual(by_type["Cross-Site Scripting (XSS)"][0]["level"], "warning")
+        self.assertEqual(by_type["SQL Injection"][0]["ruleId"], "AI-VULN-001")
+        self.assertEqual(by_type["Hardcoded Secret"][0]["ruleId"], "AI-VULN-006")
+        for r in results:
+            loc = r["locations"][0]["physicalLocation"]
+            self.assertTrue(loc["artifactLocation"]["uri"].endswith("vulnerable_example.py"))
+            self.assertGreaterEqual(loc["region"]["startLine"], 1)
+            self.assertGreaterEqual(loc["region"]["startColumn"], 1)
+            self.assertIn("Fix:", r["message"]["text"])
+
+    def test_sarif_with_no_findings(self):
+        _, sarif = self._sarif_for(ROOT / "examples" / "clean_example.py")
+        self.assertEqual(sarif["runs"][0]["results"], [])
+        # Rules are still declared, so the document stays valid.
+        self.assertEqual(len(sarif["runs"][0]["tool"]["driver"]["rules"]), 7)
+
+    def test_sarif_is_json_serialisable(self):
+        _, sarif = self._sarif_for(ROOT / "examples" / "vulnerable_example.py")
+        self.assertEqual(json.loads(json.dumps(sarif))["version"], "2.1.0")
+
+
+class TestFiltering(unittest.TestCase):
+    def _vulnerable(self):
+        return scan_file(ROOT / "examples" / "vulnerable_example.py")[1]
+
+    def test_filter_by_severity(self):
+        findings = self._vulnerable()
+        self.assertEqual(len(filter_by_severity(findings, "High")), 9)
+        self.assertEqual(len(filter_by_severity(findings, "Medium")), 10)
+        self.assertEqual(len(filter_by_severity(findings, "Low")), 10)
+        self.assertEqual(len(filter_by_severity(findings, None)), 10)
+
+    def test_normalise_severity_rejects_unknown(self):
+        with self.assertRaises(ValueError):
+            normalise_severity("Critical")
+        self.assertEqual(normalise_severity("high"), "High")
+
+    def test_parse_ignore_text(self):
+        rules = parse_ignore_text(
+            "# a comment\n"
+            "\n"
+            "examples/vulnerable_example.py:66:Hardcoded Secret\n"
+            "not-a-valid-line\n"
+            "*:*:Hardcoded Secret\n"
+        )
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[0].line, 66)
+        self.assertIsNone(rules[1].line)
+
+    def test_ignore_specific_finding(self):
+        _, findings = scan_file(ROOT / "examples" / "vulnerable_example.py")
+        results = [(str(ROOT / "examples" / "vulnerable_example.py"), findings)]
+        rules = parse_ignore_text("examples/vulnerable_example.py:66:Hardcoded Secret\n")
+        filtered, ignored = apply_ignore(results, rules)
+        self.assertEqual(ignored, 1)
+        self.assertEqual(sum(len(f) for _, f in filtered), 9)
+        self.assertNotIn("Hardcoded Secret", {f.vuln_type for _, fs in filtered for f in fs})
+
+    def test_ignore_wildcards(self):
+        _, findings = scan_file(ROOT / "examples" / "vulnerable_example.py")
+        path = str(ROOT / "examples" / "vulnerable_example.py")
+        # Type wildcard drops only the secret.
+        filtered, ignored = apply_ignore(
+            [(path, findings)], parse_ignore_text("*:*:Hardcoded Secret\n"))
+        self.assertEqual((ignored, sum(len(f) for _, f in filtered)), (1, 9))
+        # File wildcard drops everything in that file.
+        filtered, ignored = apply_ignore(
+            [(path, findings)], parse_ignore_text("vulnerable_example.py:*:*\n"))
+        self.assertEqual((ignored, sum(len(f) for _, f in filtered)), (10, 0))
+        # Type glob: all *Injection findings (SQL + command, 3 total).
+        filtered, ignored = apply_ignore(
+            [(path, findings)], parse_ignore_text("*:*:*Injection\n"))
+        self.assertEqual(ignored, 3)
+
+    def test_scan_path_min_severity_and_counts(self):
+        results = scan_path(ROOT / "examples" / "vulnerable_example.py", min_severity="High")
+        self.assertEqual(sum(len(f) for _, f in results), 9)
+        results, ignored = scan_path_with_counts(
+            ROOT / "examples" / "vulnerable_example.py",
+            ignore_rules=parse_ignore_text("*:*:Hardcoded Secret\n"),
+        )
+        self.assertEqual(ignored, 1)
+        self.assertEqual(sum(len(f) for _, f in results), 9)
+
+    def test_load_ignore_rules_missing_file(self):
+        self.assertEqual(load_ignore_rules(ROOT / "does-not-exist.ignore"), [])
+
+
+class TestCliSarifAndFilters(unittest.TestCase):
+    def _run_cli(self, *argv, cwd=None):
+        return subprocess.run(
+            [sys.executable, "scanner.py", *argv],
+            cwd=cwd or ROOT, capture_output=True, text=True, timeout=60,
+        )
+
+    def test_cli_format_sarif(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "results.sarif"
+            proc = self._run_cli(
+                "examples/", "--format", "sarif", "--output", str(out))
+            # Exit 1: the vulnerable example has findings by design.
+            self.assertEqual(proc.returncode, 1)
+            sarif = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertEqual(len(sarif["runs"][0]["results"]), 10)
+
+    def test_cli_sarif_flag_and_min_severity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "results.sarif"
+            proc = self._run_cli("examples/", "--sarif", "--output", str(out))
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(
+                len(json.loads(out.read_text(encoding="utf-8"))["runs"][0]["results"]), 10)
+        proc = self._run_cli(
+            "examples/vulnerable_example.py", "--min-severity", "High")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("Findings: 9", proc.stdout)
+        proc = self._run_cli("examples/clean_example.py", "--min-severity", "High")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("No issues found.", proc.stdout)
+
+    def test_cli_ignore_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ignore = Path(tmp) / "ignore.txt"
+            ignore.write_text("*:*:Hardcoded Secret\n", encoding="utf-8")
+            proc = self._run_cli(
+                "examples/vulnerable_example.py", "--ignore-file", str(ignore))
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("Findings: 9", proc.stdout)
+            self.assertIn("Ignored findings: 1", proc.stdout)
+
+    def test_cli_bad_severity(self):
+        proc = self._run_cli("examples/", "--min-severity", "Critical")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unknown severity", proc.stderr)
 
 
 if __name__ == "__main__":
