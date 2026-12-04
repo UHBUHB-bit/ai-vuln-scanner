@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""AI Vuln Scanner — v2 CLI.
+"""AI Vuln Scanner — v3 CLI.
 
 Usage:
     python scanner.py <path> [--json] [--output FILE]
     python scanner.py examples/vulnerable_example.py
     python scanner.py examples/ --json
     python scanner.py examples/ --llm
+    python scanner.py examples/ --format sarif --output results.sarif
+    python scanner.py examples/ --min-severity High
+    python scanner.py examples/ --ignore-file .ai-vuln-scanner-ignore
 
 <path> can be a single .py file or a directory (scanned recursively).
-No API key is needed by default: v2 uses heuristic/static rules plus
+No API key is needed by default: v3 uses heuristic/static rules plus
 a local, no-network triage (see src/ai_vuln_scanner/llm.py).
 
 LLM triage is opt-in: --llm or AI_VULN_SCANNER_LLM=1 enables the
@@ -16,6 +19,9 @@ OpenAI-compatible triage, which reads its key only from the
 environment (AI_VULN_SCANNER_LLM_API_KEY or OPENAI_API_KEY) and
 falls back to local triage when no key is set. --no-llm disables
 all triage and shows raw heuristic findings.
+
+SARIF output (--format sarif / --sarif) produces a SARIF 2.1.0
+document for GitHub code scanning and other SARIF consumers.
 """
 
 from __future__ import annotations
@@ -28,44 +34,91 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from ai_vuln_scanner import __version__
+from ai_vuln_scanner.filtering import (
+    load_default_ignore_rules,
+    load_ignore_rules,
+    normalise_severity,
+)
 from ai_vuln_scanner.llm import resolve_triage
-from ai_vuln_scanner.report import build_report, render_json, render_text
-from ai_vuln_scanner.scanner import scan_path
+from ai_vuln_scanner.report import (
+    build_report,
+    render_json,
+    render_sarif_text,
+    render_text,
+)
+from ai_vuln_scanner.scanner import scan_path_with_counts
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="AI code vulnerability scanner (v2, heuristic rules + local/LLM triage)"
+        description="AI code vulnerability scanner (v3, heuristic rules + local/LLM triage)"
     )
     parser.add_argument("path", help="Python file or directory to scan")
     parser.add_argument("--json", action="store_true", help="Output JSON instead of text")
-    parser.add_argument("--format", choices=["text", "json"], default=None,
-                        help="Output format (overrides --json)")
+    parser.add_argument("--sarif", action="store_true",
+                        help="Output SARIF 2.1.0 instead of text")
+    parser.add_argument("--format", choices=["text", "json", "sarif"], default=None,
+                        help="Output format (overrides --json / --sarif)")
     parser.add_argument("--output", help="Write the report to FILE instead of stdout")
+    parser.add_argument("--min-severity", "--severity", dest="min_severity",
+                        default=None, metavar="LEVEL",
+                        help="Only report findings at or above this severity "
+                        "(High, Medium, or Low)")
+    parser.add_argument("--ignore-file", default=None, metavar="FILE",
+                        help="Ignore file to load (default: auto-load "
+                        ".ai-vuln-scanner-ignore from the working directory "
+                        "or the scanned directory, if present)")
+    parser.add_argument("--no-ignore-file", action="store_true",
+                        help="Do not auto-load a .ai-vuln-scanner-ignore file")
     parser.add_argument("--llm", action="store_true",
                         help="Enable OpenAI-compatible LLM triage (needs API key in env; falls back to local triage without one)")
     parser.add_argument("--no-llm", action="store_true",
                         help="Disable all triage, show raw heuristic findings")
     args = parser.parse_args(argv)
 
+    try:
+        min_severity = normalise_severity(args.min_severity)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
     triage = resolve_triage(use_llm=args.llm, no_llm=args.no_llm)
 
+    # Ignore rules: an explicit --ignore-file wins; otherwise auto-load
+    # a .ai-vuln-scanner-ignore from the cwd / scanned directory,
+    # unless --no-ignore-file was given.
+    if args.ignore_file:
+        ignore_rules = load_ignore_rules(args.ignore_file)
+    elif args.no_ignore_file:
+        ignore_rules = []
+    else:
+        ignore_rules = load_default_ignore_rules(args.path)
+
     try:
-        results = scan_path(args.path, triage=triage)
+        results, ignored_count = scan_path_with_counts(
+            args.path, triage=triage,
+            min_severity=min_severity, ignore_rules=ignore_rules,
+        )
     except FileNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    report = build_report(results, version=__version__)
-    fmt = args.format or ("json" if args.json else "text")
-    text = render_json(report) if fmt == "json" else render_text(report)
+    report = build_report(results, version=__version__, ignored_count=ignored_count)
+    fmt = args.format or ("json" if args.json else "sarif" if args.sarif else "text")
+    if fmt == "json":
+        text = render_json(report)
+    elif fmt == "sarif":
+        text = render_sarif_text(report)
+    else:
+        text = render_text(report)
 
     if args.output:
         Path(args.output).write_text(text, encoding="utf-8")
     else:
         print(text, end="" if text.endswith("\n") else "\n")
 
-    # Exit 1 when findings exist, so CI can fail the build.
+    # Exit 1 when findings remain after filtering, so CI can fail
+    # the build on new findings.
     return 1 if report["summary"]["total_findings"] else 0
 
 
