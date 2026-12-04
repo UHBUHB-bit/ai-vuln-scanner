@@ -4,12 +4,13 @@ A small Python CLI code vulnerability scanner. Give it a Python file or
 directory and it reports likely vulnerabilities with a line number,
 severity, explanation, and a suggested fix.
 
-v2 is heuristic / static-rule based: fast, explainable, and it needs
+v3 is heuristic / static-rule based: fast, explainable, and it needs
 **no API key** by default. A local, no-network triage step cuts false
-positives, and an optional OpenAI-compatible LLM triage can be enabled
-(see "LLM triage" below).
+positives, an optional OpenAI-compatible LLM triage can be enabled
+(see "LLM triage" below), and v3 adds SARIF output, a severity
+filter, ignore files, and a CI workflow (see below).
 
-## What v2 detects
+## What v3 detects
 
 | Type | Severity | Example |
 | --- | --- | --- |
@@ -85,10 +86,20 @@ python scanner.py examples/ --json --output report.json
 
 # Enable LLM triage (optional, needs an API key in env)
 python scanner.py examples/ --llm
+
+# SARIF output for GitHub code scanning (see "SARIF output" below)
+python scanner.py examples/ --format sarif --output results.sarif
+# or: python scanner.py examples/ --sarif --output results.sarif
+
+# Only High findings (also: --severity High)
+python scanner.py examples/ --min-severity High
+
+# Silence known findings with an ignore file
+python scanner.py examples/ --ignore-file .ai-vuln-scanner-ignore
 ```
 
-Exit code is `1` when findings exist, `0` when clean — so CI can
-fail the build on new findings.
+Exit code is `1` when findings remain after filtering, `0` when
+clean — so CI can fail the build on new findings.
 
 ## Example output
 
@@ -107,7 +118,75 @@ Files scanned: 1  |  Findings: 10  (High: 9, Medium: 1, Low: 0)
 JSON output has the same fields under `findings[]`:
 `file`, `line`, `column`, `type`, `severity`, `title`,
 `explanation`, `fix`, `code`, plus a `summary` and a `triage_note`
-when triage changed a finding.
+when triage changed a finding. The summary also carries
+`ignored_count` — how many findings an ignore file dropped.
+
+## SARIF output
+
+```bash
+python scanner.py examples/ --format sarif --output results.sarif
+```
+
+This writes a SARIF 2.1.0 document (`$schema`
+https://json.schemastore.org/sarif-2.1.0.json): one rule per
+vulnerability type (`AI-VULN-001` … `AI-VULN-007`, with the CWE in
+`properties.cwe`), and one result per finding with `ruleId`,
+`level` (`High` → `error`, `Medium` → `warning`, `Low` → `note`),
+a message (explanation + fix), and a location
+(`artifactLocation.uri` relative to the working directory,
+`region.startLine` / `startColumn`). It is the format GitHub code
+scanning and other SARIF consumers expect, so it can be uploaded
+directly — see "CI" below.
+
+## Severity filter
+
+```bash
+python scanner.py examples/ --min-severity High    # only High findings
+python scanner.py examples/ --min-severity Medium  # High + Medium
+```
+
+`--severity` is an alias for `--min-severity`. The summary counts
+and the exit code follow the filtered results: exit `1` only when
+findings at or above the threshold remain.
+
+## Ignore file
+
+To silence a known finding (a false positive you have reviewed, or
+a deliberate exception), add a rule to an ignore file. One rule
+per line, format `file:line:type`, any field may be `*`:
+
+```
+# .ai-vuln-scanner-ignore
+examples/vulnerable_example.py:66:Hardcoded Secret
+*:*:Hardcoded Secret
+legacy.py:*:*
+*:*:*Injection
+```
+
+`#` starts a comment, blank lines are ignored, and malformed
+lines are skipped. The file field matches the scanned path, its
+basename, or a path suffix. The type field supports `fnmatch`
+wildcards (e.g. `*Injection`).
+
+The scanner auto-loads `.ai-vuln-scanner-ignore` from the working
+directory or the scanned directory when one exists (see
+`.ai-vuln-scanner-ignore.example` for a template). Pass an explicit
+file with `--ignore-file PATH`, or disable auto-loading with
+`--no-ignore-file`. Ignored findings are dropped before the report
+is built and counted in the summary as `ignored_count`.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request to
+`main`, on Python 3.10 and 3.12. It runs the tests, scans the clean
+example (which must pass), scans `examples/` into `results.sarif`,
+uploads the SARIF as a build artifact, and uploads it to GitHub
+code scanning with `github/codeql-action/upload-sarif@v3`.
+
+The upload step needs the `security-events: write` permission,
+which the workflow already requests. If the upload fails with a
+permissions error, enable code scanning uploads in the repository
+Settings: **Settings > Code security > Code scanning**.
 
 ## Tests
 
@@ -119,20 +198,28 @@ python -m unittest discover -s tests -v
 
 ```
 scanner.py                    # CLI entry point
+.github/workflows/ci.yml      # tests + scan + SARIF upload on push/PR
+.ai-vuln-scanner-ignore.example  # ignore-file template (copy to .ai-vuln-scanner-ignore)
 src/ai_vuln_scanner/
   scanner.py                  # parse + scan files / directories, apply triage
   rules.py                    # v2 detectors (7 types)
-  report.py                   # text + JSON report rendering
+  report.py                   # text + JSON + SARIF report rendering
+  filtering.py                # --min-severity and ignore-file support
   llm.py                      # LocalTriage (default), NullTriage, OpenAITriage
 examples/
   vulnerable_example.py       # deliberately vulnerable, flags all 7 types (10 findings)
   clean_example.py            # safe patterns, should report nothing
 tests/
-  test_scanner.py             # unittest, stdlib only (12 tests)
+  test_scanner.py             # unittest, stdlib only
 ```
 
 ## Version
 
+- **v3 (0.3.0)** — SARIF 2.1.0 output (`--format sarif` /
+  `--sarif`), `--min-severity` / `--severity` filtering, ignore
+  files (`.ai-vuln-scanner-ignore`, `--ignore-file`), and a CI
+  workflow (Python 3.10 + 3.12, tests, SARIF artifact + code
+  scanning upload).
 - **v2 (0.2.0)** — LLM triage (local default, optional OpenAI-compatible),
   plus Path Traversal, SSRF, Hardcoded Secret and Insecure
   Deserialization rules. 10 findings on the vulnerable example
@@ -141,7 +228,6 @@ tests/
 
 ## Roadmap
 
-- SARIF output for GitHub code scanning
 - More languages and more rules (e.g. more SSRF / secret patterns)
 - Better taint tracking (inter-procedural, data-flow)
 
