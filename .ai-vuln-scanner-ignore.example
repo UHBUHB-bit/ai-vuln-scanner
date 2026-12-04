@@ -1,0 +1,19 @@
+# Example ignore file for ai-vuln-scanner.
+#
+# Copy this file to `.ai-vuln-scanner-ignore` in the repository root
+# (or pass it with `--ignore-file`) to silence known findings.
+# One rule per line, format: file:line:type
+# Any field may be "*" (wildcard). "#" starts a comment.
+# Blank lines are ignored.
+#
+# Ignore one specific finding (file:line:type):
+# examples/vulnerable_example.py:66:Hardcoded Secret
+#
+# Ignore a whole vulnerability type everywhere:
+# *:*:Hardcoded Secret
+#
+# Ignore everything in one file:
+# legacy.py:*:*
+#
+# Ignore a type with a wildcard (e.g. all *Injection findings):
+# *:*:*Injection
