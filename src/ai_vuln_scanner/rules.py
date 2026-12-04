@@ -1,0 +1,385 @@
+"""Heuristic detectors for v1.
+
+v1 uses fast, explainable static rules (AST + simple taint tracking).
+No network, no API key, no model is required.
+
+Design note: function parameters are treated as user-controlled input
+in v1. That is intentionally conservative for a learning / demo scanner
+and is documented in the README. A future LLM triage step
+(see llm.py) can reduce false positives by checking whether a
+parameter is really user-controlled in context.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+
+SQL_KEYWORDS = ("SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "WHERE")
+SQL_EXEC_FUNCS = {"execute", "executemany", "query", "execute_query"}
+OUTPUT_FUNCS = {"print", "write", "render_template_string", "Response"}
+COMMAND_FUNCS = {"system", "popen"}
+
+# Functions that neutralise the relevant risk when they wrap input.
+ESCAPE_FUNCS = {"escape", "html_escape"}
+
+
+class Finding:
+    """One scanner finding."""
+
+    def __init__(self, vuln_type, severity, line, col, title, explanation, fix, code=""):
+        self.vuln_type = vuln_type
+        self.severity = severity
+        self.line = line
+        self.col = col
+        self.title = title
+        self.explanation = explanation
+        self.fix = fix
+        self.code = code
+
+    def to_dict(self):
+        return {
+            "type": self.vuln_type,
+            "severity": self.severity,
+            "line": self.line,
+            "column": self.col,
+            "title": self.title,
+            "explanation": self.explanation,
+            "fix": self.fix,
+            "code": self.code,
+        }
+
+
+def _source_segment(tree, node):
+    try:
+        return ast.get_source_segment(tree._source, node) or ""
+    except Exception:
+        return ""
+
+
+def _contains_sql_keyword(text):
+    upper = text.upper()
+    return any(k in upper for k in SQL_KEYWORDS)
+
+
+def _node_text(node):
+    """Best-effort literal text of a node, for SQL-keyword checks."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append(str(v.value))
+            elif isinstance(v, ast.FormattedValue):
+                parts.append("{...}")
+        return "".join(parts)
+    if isinstance(node, ast.BinOp):
+        return _node_text(node.left) + _node_text(node.right)
+    return ""
+
+
+def _mentions_name(node, names):
+    """True if the node references any name in ``names``."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id in names:
+            return True
+    return False
+
+
+def _is_tainted_expr(node, tainted):
+    """True if an expression is built from tainted data."""
+    if isinstance(node, ast.Name):
+        return node.id in tainted
+    if isinstance(node, ast.JoinedStr):
+        return any(
+            isinstance(v, ast.FormattedValue) and _is_tainted_expr(v.value, tainted)
+            for v in node.values
+        )
+    if isinstance(node, ast.BinOp):
+        return _is_tainted_expr(node.left, tainted) or _is_tainted_expr(node.right, tainted)
+    if isinstance(node, ast.Call):
+        # "x".format(tainted) / "%s" % tainted
+        if _mentions_name(node, tainted):
+            return True
+        return any(_is_tainted_expr(a, tainted) for a in node.args)
+    if isinstance(node, ast.Subscript):
+        return _is_tainted_expr(node.value, tainted)
+    return False
+
+
+def _is_escaped(node):
+    """True if input is wrapped in an escaping call, e.g. html.escape(x)."""
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = ""
+        if isinstance(func, ast.Attribute):
+            name = func.attr
+        elif isinstance(func, ast.Name):
+            name = func.id
+        if name in ESCAPE_FUNCS:
+            return True
+    return False
+
+
+def _call_name(node):
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
+def collect_tainted(tree):
+    """Collect names that are (conservatively) user-controlled.
+
+    - Function parameters
+    - Assignments from input(), request.*, sys.argv, os.environ
+    - Assignments built from an already-tainted name
+    """
+    tainted = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in node.args.args + node.args.kwonlyargs:
+                tainted.add(arg.arg)
+            if node.args.vararg:
+                tainted.add(node.args.vararg.arg)
+
+    # Repeat until fixpoint: taint propagates through assignments.
+    changed = True
+    while changed:
+        changed = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if not targets:
+                    continue
+                value = node.value
+                is_source = False
+                if isinstance(value, ast.Call):
+                    src = _call_name(value)
+                    if src in {"input", "get", "getattr"}:
+                        is_source = True
+                    # request.args.get(...), request.form[...], sys.argv
+                    seg = _source_segment(tree, value)
+                    if "request." in seg or "sys.argv" in seg or "os.environ" in seg:
+                        is_source = True
+                if is_source or _is_tainted_expr(value, tainted):
+                    for t in targets:
+                        if t not in tainted:
+                            tainted.add(t)
+                            changed = True
+    return tainted
+
+
+def collect_sql_vars(tree, tainted):
+    """Variables holding a SQL string built from tainted data."""
+    sql_vars = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                value = node.value
+                text = _node_text(value)
+                built_from_taint = _is_tainted_expr(value, tainted)
+                if _contains_sql_keyword(text) and (
+                    built_from_taint
+                    or isinstance(value, (ast.JoinedStr, ast.BinOp))
+                    or (isinstance(value, ast.Call) and _mentions_name(value, tainted))
+                ):
+                    sql_vars[target.id] = node.lineno
+    return sql_vars
+
+
+def detect_sql_injection(tree, tainted, sql_vars):
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _call_name(node) not in SQL_EXEC_FUNCS:
+            continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        # Parameterised query: execute("... %s ...", (params,)) -> safe.
+        if len(node.args) >= 2:
+            continue
+        is_sql = False
+        reason = ""
+        if isinstance(arg, ast.Name) and arg.id in sql_vars:
+            is_sql = True
+            reason = f"variable '{arg.id}' holds a SQL string built from user input"
+        elif isinstance(arg, ast.Name) and arg.id in tainted:
+            is_sql = True
+            reason = f"variable '{arg.id}' is user-controlled"
+        elif _is_tainted_expr(arg, tainted) and _contains_sql_keyword(_node_text(arg)):
+            is_sql = True
+            reason = "SQL string is built directly from user input"
+        elif isinstance(arg, (ast.JoinedStr, ast.BinOp)) and _contains_sql_keyword(_node_text(arg)):
+            is_sql = True
+            reason = "SQL string is built with string interpolation / concatenation"
+        if is_sql:
+            findings.append(
+                Finding(
+                    vuln_type="SQL Injection",
+                    severity="High",
+                    line=getattr(node, "lineno", 0),
+                    col=getattr(node, "col_offset", 0),
+                    title="SQL Injection (CWE-89)",
+                    explanation=(
+                        "A SQL query is built from user-controlled input instead of "
+                        f"using a parameterised query. {reason}. An attacker can "
+                        "change the query logic, read or modify data."
+                    ),
+                    fix="Use a parameterised query, e.g. cursor.execute("
+                    "\"SELECT * FROM users WHERE name = %s\", (username,)) "
+                    "and never interpolate user input into SQL.",
+                    code=_source_segment(tree, node),
+                )
+            )
+    return findings
+
+
+def _has_unescaped_taint(node, tainted):
+    """True if tainted data reaches output without an escaping call."""
+    if _is_escaped(node):
+        return False
+    if isinstance(node, ast.JoinedStr):
+        return any(
+            isinstance(v, ast.FormattedValue)
+            and _is_tainted_expr(v.value, tainted)
+            and not _is_escaped(v.value)
+            for v in node.values
+        )
+    if isinstance(node, ast.BinOp):
+        return _has_unescaped_taint(node.left, tainted) or _has_unescaped_taint(
+            node.right, tainted
+        )
+    return _is_tainted_expr(node, tainted)
+
+
+def detect_xss(tree, tainted):
+    findings = []
+    for node in ast.walk(tree):
+        # return f"<h1>{name}</h1>" / return "<p>" + name + "</p>"
+        if isinstance(node, ast.Return) and node.value is not None:
+            value = node.value
+            if _has_unescaped_taint(value, tainted) and isinstance(
+                value, (ast.JoinedStr, ast.BinOp)
+            ):
+                findings.append(_xss_finding(tree, node, value))
+            continue
+
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node)
+        if name not in OUTPUT_FUNCS:
+            continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        if _has_unescaped_taint(arg, tainted) and isinstance(arg, (ast.JoinedStr, ast.BinOp)):
+            findings.append(_xss_finding(tree, node, arg))
+    return findings
+
+
+def _xss_finding(tree, node, value):
+    return Finding(
+        vuln_type="Cross-Site Scripting (XSS)",
+        severity="Medium",
+        line=getattr(node, "lineno", 0),
+        col=getattr(node, "col_offset", 0),
+        title="Reflected / Unsafe Output (CWE-79)",
+        explanation=(
+            "User-controlled input is output as HTML without escaping. "
+            "An attacker can inject HTML / JavaScript that runs in a "
+            "victim's browser."
+        ),
+        fix="Escape output with html.escape(), or use a template engine "
+        "with auto-escaping, and never interpolate raw user input into HTML.",
+        code=_source_segment(tree, node),
+    )
+
+
+def detect_command_injection(tree, tainted):
+    findings = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = _call_name(node)
+        is_subprocess = False
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            if func.value.id == "subprocess" and name in {"run", "call", "Popen", "check_output"}:
+                is_subprocess = True
+        is_os_cmd = (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "os"
+            and name in COMMAND_FUNCS
+        )
+        if not (is_subprocess or is_os_cmd):
+            continue
+        if not node.args:
+            continue
+        arg = node.args[0]
+        # subprocess.run(["ls", "-l"], shell=False) with a list -> safe.
+        if isinstance(arg, (ast.List, ast.Tuple)):
+            continue
+        shell_true = any(
+            isinstance(kw, ast.keyword)
+            and kw.arg == "shell"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value is True
+            for kw in node.keywords
+        )
+        if _is_tainted_expr(arg, tainted) or shell_true:
+            # shell=True with a constant string is still risky, but v1
+            # only flags it when combined with user input, to avoid
+            # flagging harmless fixed commands.
+            if not _is_tainted_expr(arg, tainted):
+                continue
+            findings.append(
+                Finding(
+                    vuln_type="Command Injection",
+                    severity="High",
+                    line=getattr(node, "lineno", 0),
+                    col=getattr(node, "col_offset", 0),
+                    title="Command Injection (CWE-78)",
+                    explanation=(
+                        "User-controlled input is passed to a shell command "
+                        "(os.system / os.popen / subprocess with a string). "
+                        "An attacker can inject extra shell commands."
+                    ),
+                    fix="Avoid the shell: use subprocess.run([...], shell=False) "
+                    "with a list of arguments, and validate / allow-list "
+                    "user input first.",
+                    code=_source_segment(tree, node),
+                )
+            )
+    return findings
+
+
+def run_all_rules(tree):
+    """Run all v1 detectors and return deduplicated findings."""
+    # Attach source for _source_segment helpers.
+    tainted = collect_tainted(tree)
+    sql_vars = collect_sql_vars(tree, tainted)
+    findings = []
+    findings.extend(detect_sql_injection(tree, tainted, sql_vars))
+    findings.extend(detect_xss(tree, tainted))
+    findings.extend(detect_command_injection(tree, tainted))
+
+    seen = set()
+    unique = []
+    for f in findings:
+        key = (f.vuln_type, f.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(f)
+    unique.sort(key=lambda f: (f.line, f.vuln_type))
+    return unique
