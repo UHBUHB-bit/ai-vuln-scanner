@@ -1,5 +1,16 @@
 # AI Vuln Scanner
 
+[![CI](https://github.com/VulnDreamer/ai-vuln-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/VulnDreamer/ai-vuln-scanner/actions/workflows/ci.yml)
+
+## Try it in 10 seconds
+
+```bash
+git clone https://github.com/VulnDreamer/ai-vuln-scanner.git
+cd ai-vuln-scanner
+python scanner.py examples/vulnerable_example.py   # 10 findings, 9 High
+python scanner.py examples/clean_example.py        # 0 findings
+```
+
 A small Python CLI code vulnerability scanner. Give it a Python file or
 directory and it reports likely vulnerabilities with a line number,
 severity, explanation, and a suggested fix.
@@ -181,7 +192,7 @@ is built and counted in the summary as `ignored_count`.
 `main`, on Python 3.10 and 3.12. It runs the tests, scans the clean
 example (which must pass), scans `examples/` into `results.sarif`,
 uploads the SARIF as a build artifact, and uploads it to GitHub
-code scanning with `github/codeql-action/upload-sarif@v3`.
+code scanning with `github/codeql-action/upload-sarif@v4`.
 
 The upload step needs the `security-events: write` permission,
 which the workflow already requests. If the upload fails with a
