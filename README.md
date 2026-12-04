@@ -30,7 +30,7 @@ Notes:
 Python 3.10+ only, no third-party dependencies.
 
 ```bash
-git clone https://github.com/UHBUHB-bit/ai-vuln-scanner.git
+git clone https://github.com/VulnDreamer/ai-vuln-scanner.git
 cd ai-vuln-scanner
 # no pip install needed for v1
 ```
@@ -99,7 +99,7 @@ tests/
 
 ## Contributors
 
-- Kidani (UHBUHB-bit) — project owner, direction and security review
+- KeyStone / Kidani (VulnDreamer) — project owner, direction and security review
 - Muse — AI assistant, built v1 scanner, rules, reports and tests
 
 ## License
