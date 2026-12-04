@@ -97,6 +97,11 @@ tests/
 - More languages and more rules (SSRF, path traversal, hard-coded secrets)
 - SARIF output for GitHub code scanning
 
+## Contributors
+
+- Kidani (UHBUHB-bit) — project owner, direction and security review
+- Muse — AI assistant, built v1 scanner, rules, reports and tests
+
 ## License
 
 MIT — see `LICENSE`. Only scan code you own or are authorised to test.
